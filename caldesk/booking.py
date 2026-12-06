@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .model import InternalArchive, Override, Receipt, Room, Series
+from .notes import ReconciliationStatement, reconciliation_from_series
 from .policy import Quote, reschedule_fee
 
 
@@ -68,9 +69,34 @@ class BookingEngine:
                 out.append((q.start, q.end))
         return sorted(out)
 
+    def _conflicts(self, room_name: str, start: datetime, end: datetime,
+                   skip: tuple[str, datetime] | None = None) -> bool:
+        """目标时段是否与任何占用冲突。
+
+        ``skip=(uid, recurrence_id)`` 时剔除该实例自身的现行占用——
+        它正被本次改约挪走，不应挡住自己的新时段（再次改约尤其如此）。
+        """
+        for archive in self.archives:
+            for room, occ_start, occ_end, s, ov in archive.all_occupancy(
+                    self.horizon):
+                if room.name != room_name:
+                    continue
+                if skip is not None and s.uid == skip[0]:
+                    key = ov.recurrence_id if ov is not None else occ_start
+                    if key == skip[1]:
+                        continue
+                if _overlaps(start, end, occ_start, occ_end):
+                    return True
+        for r in self.reservations:
+            if r.room.name == room_name and _overlaps(start, end, r.start, r.end):
+                return True
+        for q in self.holds:
+            if q.room == room_name and _overlaps(start, end, q.start, q.end):
+                return True
+        return False
+
     def is_room_free(self, room: Room, start: datetime, end: datetime) -> bool:
-        return not any(_overlaps(start, end, bs, be)
-                       for bs, be in self.room_busy(room.name))
+        return not self._conflicts(room.name, start, end)
 
     def available_rooms(self, start: datetime, end: datetime,
                         accessible: bool = False) -> list[Room]:
@@ -112,14 +138,19 @@ class BookingEngine:
                             new_start: datetime, new_room_name: str | None,
                             interpreter: str | None = None,
                             moment: datetime | None = None) -> Receipt:
-        """把一个原实例改到新时间/新房间；冲突即拒，不产生半成品。"""
+        """把一个原实例改到新时间/新房间；冲突即拒，不产生半成品。
+
+        同一实例再次改约时，新例外以更大的 SEQUENCE 生效，旧例外仅作
+        历史保留；冲突检查不计算该实例自身的现行占用。
+        """
         series, archive = self._owned_series(uid)
         if recurrence_id not in series.expand(self.horizon):
             raise BookingError("RECURRENCE-ID 不是该周期的真实实例")
         target_room = self.rooms[new_room_name] if new_room_name else series.room
         new_end = new_start + (series.end - series.start)
 
-        if not self.is_room_free(target_room, new_start, new_end):
+        if self._conflicts(target_room.name, new_start, new_end,
+                           skip=(uid, recurrence_id)):
             raise BookingError(
                 f"目标房间 {target_room.name} 在 {new_start:%Y-%m-%d %H:%M} 已被占用")
         if interpreter and not self.is_interpreter_free(
@@ -129,7 +160,9 @@ class BookingEngine:
         fee, reason = (reschedule_fee(moment, recurrence_id)
                        if moment else (0.0, "未计费（未提供当前时刻）"))
         ov = Override(recurrence_id=recurrence_id, new_start=new_start,
-                      sequence=series.sequence + 1)
+                      sequence=series.sequence + 1,
+                      new_room=target_room if new_room_name else None,
+                      confirmed_at=moment)
         series.overrides.append(ov)
         series.sequence += 1
         if interpreter:
@@ -149,7 +182,8 @@ class BookingEngine:
                        if moment else (0.0, "未计费（未提供当前时刻）"))
         series.overrides.append(Override(recurrence_id=recurrence_id,
                                          cancelled=True,
-                                         sequence=series.sequence + 1))
+                                         sequence=series.sequence + 1,
+                                         confirmed_at=moment))
         series.exdates.add(recurrence_id)
         series.sequence += 1
         receipt = self._receipt(series, recurrence_id, "CANCEL", None,
@@ -166,6 +200,21 @@ class BookingEngine:
             actor=self.desk_id, guest=series.guest,
             old_start=recurrence_id, new_start=new_start,
             note=f"{reason}；费用 {fee:.0f}")
+
+    # ------------------------------------------------------------------
+    # 对账依据：交给便签受托柜的自包含凭据
+    # ------------------------------------------------------------------
+    def reconciliation_statement(self, uid: str, recurrence_id: datetime,
+                                 moment: datetime) -> ReconciliationStatement:
+        """出具某原实例的对账依据。
+
+        分清现行委托期限、上一接待任期与改动已确认时刻；凭据自包含，
+        不连外网的受托柜凭它办理便签寿命，无需回联预约台。
+        """
+        series, _archive = self._owned_series(uid)
+        return reconciliation_from_series(series, recurrence_id,
+                                          issued_at=moment,
+                                          issuer=self.desk_id)
 
     # ------------------------------------------------------------------
     # 新请求：无障碍房 + 连续两场同一口译员，原子确认

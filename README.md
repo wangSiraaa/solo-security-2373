@@ -22,6 +22,12 @@
 | 跨一次夏令时切换，周期挂钟时间不变 | `America/New_York` + 规则化 `VTIMEZONE`；10-21 10:00 输出 14:00Z（EDT），11-04 10:00 输出 15:00Z（EST） |
 | 把一次挪到与另一实例同日；只撤一个原实例，检查另一单 | `test_move_one_instance_onto_same_day_then_cancel_one_original`：取消以 UID+RECURRENCE-ID 精确命中，南馆 14:00 一单照常可入住 |
 | 还原馆内材料，只改口译员已占的半小时；已购房间不可重复占用 | `test_restore_archive_then_only_move_interpreters_half_hour`：重叠预订被拒，平移到空闲半小时后成功，原售出占用保留 |
+| 再次改约后，外借公报跟随最新生效时段（D2） | `Series.override_for()` 取 SEQUENCE 最大者；被取代的旧例外仅作历史保留（`known_issues/rebook.py`） |
+| 改约换房后，外借公报按目标房间占用（D3） | `Override.new_room` + `InternalArchive.all_occupancy()`；馆内 ICS 的 LOCATION 随例外往返（`known_issues/room.py`） |
+| 预约侧交出分清现行委托期限、上一接待任期、改动已确认时刻的对账依据 | `BookingEngine.reconciliation_statement()` → `notes.ReconciliationStatement`（自包含，离线可用） |
+| 受托柜凭依据办理：交回私档、到期撤读封存、无保留授权则销除并留凭件 | `caldesk/notes.py` 的 `NoteCabinet`：`return_note / seal_due / destroy_note` + 本地动作日志（`tests/test_notes.py`） |
+| 仅真实改约能移动需要保留的时限；保留授权决定到期动作 | `receive_statement()` 只对授权便签记 EXTEND；内容不变的凭据不移动任何时限；`destroy_note` 拒绝有授权者 |
+| 柜台离线，后来一张便签照常办 | 对账依据在手即可核对新便签使用期（`submit` 校验现行委托期限），动作全量入本地日志事后可审 |
 
 ## 代价规则（方案一）
 
@@ -36,8 +42,20 @@
 ```bash
 python -m caldesk.cli cost                  # 查看代价规则
 python -m caldesk.cli demo sample_calendars # 跑通完整情节并写出 ICS
-python -m unittest discover -s tests -v     # 18 个测试
+python -m unittest discover -s tests -v     # 28 个测试
 ```
+
+## 修复记录（known_issues）
+
+- **D2 再次改约不生效**：同一实例第二次改约被接受后，外借公报仍发布
+  第一次的时段。修复：`Series.override_for()` 以 SEQUENCE 最大者为
+  生效例外；改约冲突检查剔除该实例自身的现行占用（`booking._conflicts`
+  的 `skip` 参数），再次改约不会被自己的旧时段挡住。
+- **D3 改约换房不生效**：接受换房后公报仍写原房间。修复：`Override`
+  增加 `new_room`，占用汇总与馆内 ICS 写出/读入都按目标房间。
+- 复现方式：`git worktree add /tmp/caldesk-repro 5e95ffc` 后在
+  `/tmp/caldesk-repro` 跑 `python3 known_issues/rebook.py` 与
+  `python3 known_issues/room.py`（原提交上均失败，本树上通过）。
 
 ## 目录
 
@@ -46,12 +64,13 @@ caldesk/
   time_utils.py   时区、夏令时 VTIMEZONE、WEEKLY 展开、RFC5545 折行
   ical.py         iCalendar 读取（RRULE/例外/取消/EXDATE）与写出
   model.py        Room / Series / Override / Receipt / InternalArchive
-  booking.py      占用冲突、改约权、报价锁定、原子两场预订
+  booking.py      占用冲突、改约权、报价锁定、原子两场预订、对账依据出具
   external.py     外借匿名连续区段日历与防泄露自检
   policy.py       周期/临时改约代价与报价
   notices.py      外借日历更新通知板
+  notes.py        临时准备便签寿命：受托柜、对账办理、交回/封存/销除凭件
   scenario.py     题面完整情节
-tests/            18 个测试，覆盖上述每一条
+tests/            28 个测试，覆盖上述每一条
 sample_calendars/ demo 落盘的 5 份 ICS
 ```
 

@@ -46,10 +46,18 @@ class Series:
         return expand_weekly_rrule(self.start, self.rrule, horizon=horizon)
 
     def override_for(self, key: datetime) -> "Override | None":
+        """该原实例当前生效的例外：同一 RECURRENCE-ID 以 SEQUENCE 最大者为准。
+
+        被取代的旧例外仍留在 ``overrides`` 里充当改动历史（对账依据据此
+        重建“上一接待任期”），但不再影响生效占用。
+        """
+        best: "Override | None" = None
         for ov in self.overrides:
-            if ov.recurrence_id == key:
-                return ov
-        return None
+            if ov.recurrence_id != key:
+                continue
+            if best is None or ov.sequence >= best.sequence:
+                best = ov
+        return best
 
     def effective_occurrences(self, horizon: datetime | None = None):
         """展开为真正占用房间的 (起点, 终点, 来源覆盖项或 None)。
@@ -82,6 +90,8 @@ class Override:
     summary: str | None = None
     guest: str | None = None
     sequence: int = 0
+    new_room: "Room | None" = None        # 改约同时换房（None = 不换）
+    confirmed_at: datetime | None = None  # 预约侧确认本次改动的时刻
 
     @property
     def is_reschedule(self) -> bool:
@@ -125,5 +135,8 @@ class InternalArchive:
         out = []
         for s in self.series:
             for start, end, ov in s.effective_occurrences(horizon):
-                out.append((s.room, start, end, s, ov))
+                room = s.room
+                if ov is not None and ov.is_reschedule and ov.new_room is not None:
+                    room = ov.new_room  # 改约换房后按目标房间占用
+                out.append((room, start, end, s, ov))
         return out
